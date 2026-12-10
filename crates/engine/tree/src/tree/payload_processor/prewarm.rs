@@ -43,7 +43,7 @@ use reth_provider::{
 use reth_revm::database::StateProviderDatabase;
 use reth_storage_overlay::OverlayStateProviderFactory;
 use reth_tasks::{pool::WorkerPool, Runtime};
-use reth_trie_common::MultiProofTargetsV2;
+use reth_trie_common::{keccak256_batch_with, MultiProofTargetsV2};
 use revm::{context::Transaction as _, state::EvmState};
 use std::{
     sync::{
@@ -871,10 +871,13 @@ where
         // changes to start processing them before potentially hitting the db in the next step.
         if account_changes.has_storage_changes() {
             let hashed_address = *hashed_address.get_or_insert_with(|| keccak256(address));
-            let storage_map = reth_trie::HashedStorage::from_iter(
-                account_changes
-                    .storage_post_states()
-                    .map(|(slot, value)| (keccak256(slot.to_be_bytes::<32>()), value)),
+            let mut storage_map = reth_trie::HashedStorage::default();
+            keccak256_batch_with(
+                account_changes.storage_post_states(),
+                |(slot, _)| slot.to_be_bytes::<32>(),
+                |(_, value), hashed_slot| {
+                    storage_map.storage.insert(hashed_slot, value);
+                },
             );
 
             let mut hashed_state = reth_trie::HashedPostState::default();
@@ -950,10 +953,15 @@ where
 /// Withdrawals only modify account balances (no storage), so the targets contain
 /// only account-level entries with empty storage sets.
 fn multiproof_targets_from_withdrawals(withdrawals: &[Withdrawal]) -> MultiProofTargetsV2 {
-    MultiProofTargetsV2 {
-        account_targets: withdrawals.iter().map(|w| keccak256(w.address).into()).collect(),
-        ..Default::default()
-    }
+    let mut account_targets = Vec::with_capacity(withdrawals.len());
+    keccak256_batch_with(
+        withdrawals,
+        |w| w.address,
+        |_, hashed_address| {
+            account_targets.push(hashed_address.into());
+        },
+    );
+    MultiProofTargetsV2 { account_targets, ..Default::default() }
 }
 
 /// The events the pre-warm task can handle.

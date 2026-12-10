@@ -1,10 +1,13 @@
 use super::{
-    branch_child_idx::{BranchChildIdx, BranchChildIter},
-    ArenaSparseNode, ArenaSparseNodeState, BranchChild, Index, NodeArena,
+    branch_child_idx::BranchChildIdx, ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState,
+    BranchChild, Index, NodeArena,
 };
-use alloc::vec::Vec;
 use reth_trie_common::Nibbles;
+use smallvec::SmallVec;
 use tracing::{instrument, trace};
+
+#[cfg(all(debug_assertions, not(feature = "dst")))]
+use super::branch_child_idx::BranchChildIter;
 
 const TRACE_TARGET: &str = "trie::arena::cursor";
 
@@ -16,12 +19,13 @@ const TRACE_TARGET: &str = "trie::arena::cursor";
 pub(super) struct ArenaCursorStackEntry {
     /// The arena index of this node.
     pub(super) index: Index,
-    /// The nibble length of the absolute path of this node (not including its `short_key`).
+    /// The nibble length of the absolute path of this node (not including an extension key).
     /// A [`Nibbles`] holds at most 64 nibbles, so this always fits in a `u8`.
     path_len: u8,
     /// The dense index at which to resume child iteration in [`ArenaCursor::next`].
     /// Only meaningful when this entry's node is a branch. Ranges over `0..=16`, where 16 means
     /// the last child of a full branch has been visited.
+    #[cfg(all(debug_assertions, not(feature = "dst")))]
     next_dense_idx: u8,
 }
 
@@ -33,8 +37,15 @@ pub(super) enum SeekResult {
     /// The stack head is a leaf whose full path matches the target exactly.
     RevealedLeaf,
     /// The next child along the path is blinded (unrevealed).
-    Blinded,
-    /// The target path diverges from the stack head's `short_key` (branch or leaf).
+    Blinded {
+        /// Logical path length of the parent branch containing this blinded child.
+        logical_len: u8,
+        /// Arena index of the parent Branch node (resolving any Extension).
+        branch_idx: Index,
+        /// Dense index of the blinded child inside the parent branch's children array.
+        dense_child_idx: BranchChildIdx,
+    },
+    /// The target path diverges from the stack head's extension or leaf key.
     Diverged,
     /// The target nibble has no child in the branch's `state_mask`.
     NoChild { child_nibble: u8 },
@@ -43,6 +54,7 @@ pub(super) enum SeekResult {
 }
 
 /// Result of [`ArenaCursor::next`] describing what the cursor did.
+#[cfg(all(debug_assertions, not(feature = "dst")))]
 #[derive(Debug)]
 pub(super) enum NextResult {
     /// The head is a non-branch node (subtrie, taken-subtrie, leaf, etc.).
@@ -55,6 +67,65 @@ pub(super) enum NextResult {
     Done,
 }
 
+/// Extracts the nibble at idx from path without bounds-checking overhead.
+#[inline]
+fn nibble_at(path: &Nibbles, idx: usize) -> u8 {
+    debug_assert!(idx < path.len());
+    let mut n = *path;
+    let limbs = *n.as_mut_uint_unchecked().as_limbs();
+    let limb = limbs[3 - (idx >> 4)];
+    ((limb >> (60 - ((idx & 15) << 2))) & 0xF) as u8
+}
+
+/// Checks whether `full_path[start..start + key.len()] == *key`.
+/// Caller must ensure `start + key.len() <= full_path.len()`.
+#[inline]
+fn nibbles_match_at(full_path: &Nibbles, start: usize, key: &Nibbles) -> bool {
+    let klen = key.len();
+    debug_assert!(start + klen <= full_path.len());
+    if klen == 0 {
+        return true;
+    }
+    if start < 16 {
+        let mut f = *full_path;
+        let mut k = *key;
+        let fl = *f.as_mut_uint_unchecked().as_limbs();
+        let kl = *k.as_mut_uint_unchecked().as_limbs();
+        let s = start << 2;
+        if klen <= 16 {
+            let w = if s == 0 { fl[3] } else { (fl[3] << s) | (fl[2] >> (64 - s)) };
+            let mask = u64::MAX << ((16 - klen) << 2);
+            return (w & mask) == kl[3];
+        }
+        if start + klen == 64 && full_path.len() == 64 {
+            if s == 0 {
+                return fl == kl;
+            }
+            if ((fl[3] << s) | (fl[2] >> (64 - s))) != kl[3] {
+                return false;
+            }
+            if ((fl[2] << s) | (fl[1] >> (64 - s))) != kl[2] {
+                return false;
+            }
+            if ((fl[1] << s) | (fl[0] >> (64 - s))) != kl[1] {
+                return false;
+            }
+            return (fl[0] << s) == kl[0];
+        }
+    }
+    full_path.slice_unchecked(start, start + klen) == *key
+}
+
+/// Returns the branch node represented by an arena node.
+#[inline]
+pub(super) fn branch_idx(arena: &NodeArena, idx: Index) -> Option<Index> {
+    match &arena[idx] {
+        ArenaSparseNode::Branch(_) => Some(idx),
+        ArenaSparseNode::Extension { child, .. } => Some(*child),
+        _ => None,
+    }
+}
+
 /// A cursor for depth-first traversal of an arena-based sparse trie.
 ///
 /// Wraps a stack of [`ArenaCursorStackEntry`]s and provides methods for navigating
@@ -65,18 +136,21 @@ pub(super) enum NextResult {
 /// reference, so the caller retains full ownership of the arena between calls.
 #[derive(Debug, Default, Clone)]
 pub(super) struct ArenaCursor {
-    stack: Vec<ArenaCursorStackEntry>,
+    stack: SmallVec<[ArenaCursorStackEntry; 16]>,
     /// A path that every stack entry's path is a prefix of: the entry with `path_len` nibbles
     /// has the absolute path `path[..path_len]`.
     ///
-    /// It holds the last seeked target, or the path of the deepest node a [`Self::next`] walk
+    /// It holds the last seeked target, or the path of the deepest node a `next` walk
     /// descended to, and may therefore be longer than the head's own path. Popping never
     /// shortens it, which is what keeps the ancestor test in [`Self::seek`] to a single
     /// [`Nibbles::common_prefix_length`].
     path: Nibbles,
-    /// Whether the head entry should be popped at the start of the next [`Self::next`] call.
-    /// Set when `next` returns [`NextResult::NonBranch`] or [`NextResult::Branch`].
+    /// Whether the head entry should be popped at the start of the next `next` call.
+    /// Set when `next` returns `NextResult::NonBranch` or `NextResult::Branch`.
     needs_pop: bool,
+    /// Bitmask of stack depths (`0..stack.len()`) whose node became dirty during this walk and
+    /// still need to propagate dirty state to their parent when popped.
+    dirty_mask: u128,
 }
 
 impl ArenaCursor {
@@ -96,7 +170,8 @@ impl ArenaCursor {
     /// # Panics
     ///
     /// Panics if the stack is empty.
-    pub(super) const fn depth(&self) -> usize {
+    #[inline]
+    pub(super) fn depth(&self) -> usize {
         self.stack.len() - 1
     }
 
@@ -130,13 +205,70 @@ impl ArenaCursor {
         );
         self.stack.clear();
         self.needs_pop = false;
+        self.dirty_mask = 0;
         self.path = path;
         self.push(arena, idx, path.len());
     }
 
+    /// Marks the current head stack entry as dirty so popping it propagates dirty state to its
+    /// parent without re-inspecting clean nodes in the arena.
+    ///
+    /// [`Self::pop`] only reads the mask, so every change that dirties the head node must also
+    /// mark it. Prefer the helpers that do both, [`Self::insert_head_branch_child`],
+    /// [`Self::remove_head_branch_child`] and [`Self::replace_head_index`], over writing the
+    /// node state directly. Hashing checks that every dirty leaf is reachable through dirty
+    /// branches, so a missed mark above a dirty leaf fails loudly instead of leaving a stale hash.
+    #[inline]
+    pub(super) fn mark_head_dirty(&mut self) {
+        let depth = self.stack.len() - 1;
+        self.dirty_mask |= 1u128 << depth;
+    }
+
+    /// Inserts `child` at `nibble` into the head branch (the branch below an extension head),
+    /// marking the branch dirty in the arena and in the cursor.
+    pub(super) fn insert_head_branch_child(
+        &mut self,
+        arena: &mut NodeArena,
+        nibble: u8,
+        child: BranchChild,
+    ) {
+        let idx = branch_idx(arena, self.head_entry().index).expect("head must be a branch");
+        arena[idx].branch_mut().set_child(nibble, child);
+        self.mark_head_dirty();
+    }
+
+    /// Removes the child at `nibble` from the head branch (the branch below an extension head),
+    /// marking the branch dirty in the arena and in the cursor. Returns the branch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the head is not a branch or extension, or has no child at `nibble`.
+    pub(super) fn remove_head_branch_child<'a>(
+        &mut self,
+        arena: &'a mut NodeArena,
+        nibble: u8,
+    ) -> &'a mut ArenaSparseNodeBranch {
+        let idx = branch_idx(arena, self.head_entry().index).expect("head must be a branch");
+        let branch = arena[idx].branch_mut();
+        branch.remove_child(nibble);
+        self.mark_head_dirty();
+        branch
+    }
+
+    /// Pops all entries above the root without propagating dirty state.
+    /// Used after read-only/reveal traversals that never dirty nodes.
+    #[inline]
+    pub(super) fn drain_clean(&mut self) {
+        self.needs_pop = false;
+        self.dirty_mask = 0;
+        if self.stack.len() > 1 {
+            self.stack.truncate(1);
+        }
+    }
+
     /// Pushes an entry onto the stack for the node at the given index, whose absolute path is
     /// the first `path_len` nibbles of [`Self::path`].
-    fn push(&mut self, arena: &NodeArena, idx: Index, path_len: usize) {
+    pub(super) fn push(&mut self, arena: &NodeArena, idx: Index, path_len: usize) {
         debug_assert!(arena.contains_key(idx), "push called with invalid arena index");
         debug_assert!(
             path_len <= self.path.len(),
@@ -146,6 +278,7 @@ impl ArenaCursor {
         self.stack.push(ArenaCursorStackEntry {
             index: idx,
             path_len: path_len as u8,
+            #[cfg(all(debug_assertions, not(feature = "dst")))]
             next_dense_idx: 0,
         });
         trace!(
@@ -163,42 +296,84 @@ impl ArenaCursor {
     /// insertion can immediately reuse its index.
     #[instrument(level = "trace", target = TRACE_TARGET, skip(self, arena))]
     pub(super) fn pop(&mut self, arena: &mut NodeArena) -> ArenaCursorStackEntry {
+        let depth = self.stack.len() - 1;
         let entry = self.stack.pop().expect("pop can't be called on empty stack");
         self.needs_pop = false;
-        trace!(
-            target: TRACE_TARGET,
-            idx = ?entry.index,
-            path = ?self.entry_path(&entry),
-            "Popped stack entry",
-        );
-        let node = &arena[entry.index];
+        let bit = 1u128 << depth;
+        let marked_dirty = (self.dirty_mask & bit) != 0;
+        self.dirty_mask &= !bit;
 
         #[cfg(debug_assertions)]
-        if let ArenaSparseNode::Subtrie(s) = node {
-            let entry_path = self.path.slice_unchecked(0, entry.path_len as usize);
-            debug_assert_eq!(
-                s.path, entry_path,
-                "subtrie cached path {:?} does not match stack entry path {:?}",
-                s.path, entry_path,
-            );
+        {
+            let node = &arena[entry.index];
+            if let ArenaSparseNode::Subtrie(s) = node {
+                let entry_path = self.path.slice_unchecked(0, entry.path_len as usize);
+                debug_assert_eq!(
+                    s.path, entry_path,
+                    "subtrie cached path {:?} does not match stack entry path {:?}",
+                    s.path, entry_path,
+                );
+            }
+            if !marked_dirty && let Some(parent) = self.stack.last() {
+                let child_is_dirty = match node {
+                    ArenaSparseNode::Branch(b) => matches!(b.state, ArenaSparseNodeState::Dirty),
+                    ArenaSparseNode::Extension { child, .. } => {
+                        matches!(arena[*child].state_ref(), Some(ArenaSparseNodeState::Dirty))
+                    }
+                    ArenaSparseNode::Leaf { state, .. } => {
+                        matches!(state, ArenaSparseNodeState::Dirty)
+                    }
+                    ArenaSparseNode::Subtrie(_) => {
+                        matches!(node.state_ref(), Some(ArenaSparseNodeState::Dirty))
+                    }
+                    _ => false,
+                };
+                if child_is_dirty {
+                    let parent_branch_idx = branch_idx(arena, parent.index)
+                        .expect("parent must be a branch or extension");
+                    debug_assert!(
+                        matches!(
+                            arena[parent_branch_idx].state_ref(),
+                            Some(ArenaSparseNodeState::Dirty)
+                        ),
+                        "dirty_mask missed dirty child at depth {depth} whose parent is clean",
+                    );
+                }
+            }
         }
 
-        if let Some(parent) = self.stack.last() {
-            let child_is_dirty = match node {
-                ArenaSparseNode::Branch(b) => matches!(b.state, ArenaSparseNodeState::Dirty),
-                ArenaSparseNode::Leaf { state, .. } => matches!(state, ArenaSparseNodeState::Dirty),
-                ArenaSparseNode::Subtrie(s) => {
-                    let root = &s.arena[s.root];
-                    matches!(root.state_ref(), Some(ArenaSparseNodeState::Dirty))
-                }
-                _ => false,
-            };
-            if child_is_dirty {
-                *arena[parent.index].state_mut() = ArenaSparseNodeState::Dirty;
+        if marked_dirty && let Some(parent) = self.stack.last() {
+            let parent_bit = 1u128 << (depth - 1);
+            if (self.dirty_mask & parent_bit) == 0 {
+                self.dirty_mask |= parent_bit;
+                let parent_branch_idx =
+                    branch_idx(arena, parent.index).expect("parent must be a branch or extension");
+                *arena[parent_branch_idx].state_mut() = ArenaSparseNodeState::Dirty;
             }
         }
 
         entry
+    }
+
+    /// Pops the top entry and inspects the arena directly for dirty state (used when the head
+    /// node may have been dirtied out-of-band, such as a restored parallel subtrie).
+    pub(super) fn pop_checking_dirty(&mut self, arena: &mut NodeArena) -> ArenaCursorStackEntry {
+        let head_idx = self.head_entry().index;
+        let is_dirty = match &arena[head_idx] {
+            ArenaSparseNode::Branch(b) => matches!(b.state, ArenaSparseNodeState::Dirty),
+            ArenaSparseNode::Extension { child, .. } => {
+                matches!(arena[*child].state_ref(), Some(ArenaSparseNodeState::Dirty))
+            }
+            ArenaSparseNode::Leaf { state, .. } => matches!(state, ArenaSparseNodeState::Dirty),
+            node @ ArenaSparseNode::Subtrie(_) => {
+                matches!(node.state_ref(), Some(ArenaSparseNodeState::Dirty))
+            }
+            _ => false,
+        };
+        if is_dirty {
+            self.mark_head_dirty();
+        }
+        self.pop(arena)
     }
 
     /// Drains the stack down to the root, propagating dirty state from each popped entry
@@ -213,7 +388,7 @@ impl ArenaCursor {
     }
 
     /// Returns the logical path of the branch at the top of the stack.
-    /// The logical path is `head_path() + branch.short_key`.
+    /// The logical path is `head_path() + extension.key`, when the head is an extension.
     pub(super) fn head_logical_branch_path(&self, arena: &NodeArena) -> Nibbles {
         self.logical_branch_path(arena, self.head_entry())
     }
@@ -222,7 +397,7 @@ impl ArenaCursor {
     /// Equivalent to `head_logical_branch_path(arena).len()` but avoids constructing the path.
     pub(super) fn head_logical_branch_path_len(&self, arena: &NodeArena) -> usize {
         let head = self.head_entry();
-        head.path_len as usize + arena[head.index].branch_ref().short_key.len()
+        head.path_len as usize + arena[head.index].extension_key().map_or(0, Nibbles::len)
     }
 
     /// Returns the logical path of the parent branch entry (second from top of the stack).
@@ -234,6 +409,8 @@ impl ArenaCursor {
     /// Replaces the arena index stored in the head entry with `new_idx`, and updates the
     /// parent branch's children array to point to the new index. If the head is the root
     /// (stack has one entry), `root` is updated instead.
+    ///
+    /// The head is marked dirty, since a replaced node always changes its parent's encoding.
     pub(super) fn replace_head_index(
         &mut self,
         arena: &mut NodeArena,
@@ -245,6 +422,8 @@ impl ArenaCursor {
         let old_idx = head.index;
         head.index = new_idx;
 
+        self.mark_head_dirty();
+
         let Some(parent) = self.parent() else {
             *root = new_idx;
             return;
@@ -253,7 +432,9 @@ impl ArenaCursor {
         let child_nibble =
             child_nibble.expect("if cursor has a parent then the head path can't be empty");
 
-        let parent_branch = arena[parent.index].branch_mut();
+        let parent_branch_idx =
+            branch_idx(arena, parent.index).expect("parent must be a branch or extension");
+        let parent_branch = arena[parent_branch_idx].branch_mut();
         let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
             .expect("child nibble not found in parent state_mask");
 
@@ -279,6 +460,10 @@ impl ArenaCursor {
     /// can read it via [`Self::head`].
     ///
     /// Returns [`NextResult::Done`] when the stack is empty (traversal complete).
+    ///
+    /// Only debug builds walk the trie this way, to check the subtrie structure; production
+    /// walks use [`Self::seek`].
+    #[cfg(all(debug_assertions, not(feature = "dst")))]
     #[instrument(level = "trace", target = TRACE_TARGET, skip_all, ret)]
     pub(super) fn next(
         &mut self,
@@ -296,13 +481,14 @@ impl ArenaCursor {
             let head_idx = head.index;
             let head_path_len = head.path_len as usize;
 
-            let ArenaSparseNode::Branch(branch) = &arena[head_idx] else {
+            let Some(branch_idx) = branch_idx(arena, head_idx) else {
                 self.needs_pop = true;
                 return NextResult::NonBranch;
             };
+            let branch = arena[branch_idx].branch_ref();
 
             let state_mask = branch.state_mask;
-            let short_key = branch.short_key;
+            let short_key = arena[head_idx].extension_key().copied().unwrap_or_default();
             let start = head.next_dense_idx as usize;
             let child_depth = self.stack.len();
 
@@ -313,7 +499,7 @@ impl ArenaCursor {
                 }
 
                 let Some(child_idx) =
-                    arena[head_idx].branch_ref().children[branch_child_idx].revealed_index()
+                    arena[branch_idx].branch_ref().children[branch_child_idx].revealed_index()
                 else {
                     continue;
                 };
@@ -349,10 +535,30 @@ impl ArenaCursor {
         // `full_path` exactly when its length fits within the common prefix of the previous
         // target and this one.
         let common = self.path.common_prefix_length(full_path);
-        while self.stack.len() > 1 && self.head_entry().path_len as usize > common {
-            self.pop(arena);
+        if self.dirty_mask == 0 {
+            while self.stack.len() > 1 && self.head_entry().path_len as usize > common {
+                self.stack.pop();
+            }
+        } else {
+            while self.stack.len() > 1 && self.head_entry().path_len as usize > common {
+                self.pop(arena);
+            }
         }
+        self.descend(arena, full_path, common)
+    }
 
+    /// Read-only seek for `reveal_nodes`: pops entries directly without dirty propagation.
+    #[inline]
+    pub(super) fn seek_for_reveal(&mut self, arena: &NodeArena, full_path: &Nibbles) -> SeekResult {
+        let common = self.path.common_prefix_length(full_path);
+        while self.stack.len() > 1 && self.head_entry().path_len as usize > common {
+            self.stack.pop();
+        }
+        self.descend(arena, full_path, common)
+    }
+
+    #[inline]
+    fn descend(&mut self, arena: &NodeArena, full_path: &Nibbles, common: usize) -> SeekResult {
         if self.head_entry().path_len as usize > common {
             // The target is not below the walk's root. Callers only seek within the root's
             // prefix, so this cannot happen for a revealed root; leaving `self.path` alone
@@ -365,53 +571,72 @@ impl ArenaCursor {
             return SeekResult::Diverged;
         }
         self.path = *full_path;
+        let nodes = arena.nodes_slice();
+        let full_len = full_path.len();
+        let (mut head_idx, mut head_path_len) = {
+            let head = self.head_entry();
+            (head.index, head.path_len as usize)
+        };
 
         loop {
-            let head = self.head_entry();
-            let head_idx = head.index;
-            let head_path_len = head.path_len as usize;
-
-            let head_branch = match &arena[head_idx] {
+            let (head_branch_idx, head_branch, short_key) = match &nodes[head_idx.get()] {
                 ArenaSparseNode::EmptyRoot { .. } => {
                     return SeekResult::EmptyRoot;
                 }
                 ArenaSparseNode::Leaf { key, .. } => {
-                    return if full_path.slice_unchecked(head_path_len, full_path.len()) == *key {
+                    return if head_path_len + key.len() == full_len &&
+                        nibbles_match_at(full_path, head_path_len, key)
+                    {
                         SeekResult::RevealedLeaf
                     } else {
                         SeekResult::Diverged
                     };
                 }
-                ArenaSparseNode::Branch(b) => b,
+                ArenaSparseNode::Branch(b) => (head_idx, b, None),
+                ArenaSparseNode::Extension { key, child } => {
+                    let b = match &nodes[child.get()] {
+                        ArenaSparseNode::Branch(b) => b,
+                        other => panic!("extension child must be Branch, got {other:?}"),
+                    };
+                    (*child, b, Some(key))
+                }
                 ArenaSparseNode::Subtrie(_) => {
                     return SeekResult::RevealedSubtrie;
                 }
-                _ => unreachable!("unexpected node type on stack: {:?}", arena[head_idx]),
+                other => unreachable!("unexpected node type on stack: {:?}", other),
             };
 
-            let short_key = &head_branch.short_key;
-            let logical_len = head_path_len + short_key.len();
+            let logical_len = if let Some(short_key) = short_key {
+                let logical_len = head_path_len + short_key.len();
+                if full_len <= logical_len || !nibbles_match_at(full_path, head_path_len, short_key)
+                {
+                    return SeekResult::Diverged;
+                }
+                logical_len
+            } else {
+                if full_len <= head_path_len {
+                    return SeekResult::Diverged;
+                }
+                head_path_len
+            };
 
-            // If full_path doesn't extend past the branch's logical path, the target is at or
-            // within the branch's short_key — treat as diverged. Most branches carry no
-            // short_key, in which case there is nothing left to compare.
-            if full_path.len() <= logical_len ||
-                (!short_key.is_empty() &&
-                    full_path.slice_unchecked(head_path_len, logical_len) != *short_key)
-            {
-                return SeekResult::Diverged;
-            }
-
-            let child_nibble = full_path.get_unchecked(logical_len);
+            let child_nibble = nibble_at(full_path, logical_len);
             let Some(branch_child_idx) = BranchChildIdx::new(head_branch.state_mask, child_nibble)
             else {
                 return SeekResult::NoChild { child_nibble };
             };
 
             let Some(child_idx) = head_branch.children[branch_child_idx].revealed_index() else {
-                return SeekResult::Blinded;
+                return SeekResult::Blinded {
+                    logical_len: logical_len as u8,
+                    branch_idx: head_branch_idx,
+                    dense_child_idx: branch_child_idx,
+                };
             };
-            self.push(arena, child_idx, logical_len + 1);
+            let next_path_len = logical_len + 1;
+            self.push(arena, child_idx, next_path_len);
+            head_idx = child_idx;
+            head_path_len = next_path_len;
         }
     }
 
@@ -425,10 +650,12 @@ impl ArenaCursor {
         self.path.slice_unchecked(0, entry.path_len as usize)
     }
 
-    /// Returns the logical path of a branch stack entry: `entry path + branch.short_key`.
+    /// Returns the logical path of a branch stack entry: `entry path + extension.key`.
     fn logical_branch_path(&self, arena: &NodeArena, entry: &ArenaCursorStackEntry) -> Nibbles {
         let mut path = self.entry_path(entry);
-        path.extend(&arena[entry.index].branch_ref().short_key);
+        if let Some(key) = arena[entry.index].extension_key() {
+            path.extend(key);
+        }
         path
     }
 }

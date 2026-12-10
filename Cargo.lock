@@ -10997,6 +10997,7 @@ dependencies = [
  "arrayvec",
  "bincode",
  "bytes",
+ "codspeed-criterion-compat",
  "derive_more",
  "hash-db",
  "itertools 0.14.0",
