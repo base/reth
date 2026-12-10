@@ -13,6 +13,7 @@ use reth_db_api::{
 use reth_storage_api::{ChangeSetReader, DBProvider, StorageChangeSetReader};
 use reth_storage_errors::provider::ProviderError;
 use reth_trie::{
+    keccak256_batch_with,
     prefix_set::{PrefixSetMut, TriePrefixSets},
     Nibbles,
 };
@@ -35,14 +36,20 @@ where
 
     // Get account changesets using the provider (handles static files + database)
     let account_changesets = provider.account_changesets_range(*range.start()..*range.end() + 1)?;
+    let mut hashed_addresses = Vec::with_capacity(account_changesets.len());
+    keccak256_batch_with(
+        account_changesets,
+        |(_, AccountBeforeTx { address, .. })| *address,
+        |_, hashed_address| hashed_addresses.push(hashed_address),
+    );
+    hashed_addresses.sort_unstable();
+    hashed_addresses.dedup();
 
     // We still need direct access to HashedAccounts table
     let mut account_hashed_state_cursor = tx.cursor_read::<tables::HashedAccounts>()?;
 
-    for (_, AccountBeforeTx { address, .. }) in account_changesets {
-        let hashed_address = keccak256(address);
+    for hashed_address in hashed_addresses {
         account_prefix_set.insert(Nibbles::unpack(hashed_address));
-
         if account_hashed_state_cursor.seek_exact(hashed_address)?.is_none() {
             destroyed_accounts.insert(hashed_address);
         }
@@ -54,21 +61,25 @@ where
     // Memoizing the last address avoids re-hashing it once per slot; the repeated account prefix
     // insert can be skipped because `PrefixSetMut::freeze` deduplicates anyway.
     let mut last_address: Option<(Address, B256)> = None;
-    for (BlockNumberAddress((_, address)), storage_entry) in storage_changesets {
-        let hashed_address = match last_address {
-            Some((last, hashed)) if last == address => hashed,
-            _ => {
-                let hashed = keccak256(address);
-                account_prefix_set.insert(Nibbles::unpack(hashed));
-                last_address = Some((address, hashed));
-                hashed
-            }
-        };
-        storage_prefix_sets
-            .entry(hashed_address)
-            .or_default()
-            .insert(Nibbles::unpack(keccak256(storage_entry.key)));
-    }
+    keccak256_batch_with(
+        storage_changesets,
+        |(_, storage_entry)| storage_entry.key,
+        |(BlockNumberAddress((_, address)), _), hashed_slot| {
+            let hashed_address = match last_address {
+                Some((last, hashed)) if last == address => hashed,
+                _ => {
+                    let hashed = keccak256(address);
+                    account_prefix_set.insert(Nibbles::unpack(hashed));
+                    last_address = Some((address, hashed));
+                    hashed
+                }
+            };
+            storage_prefix_sets
+                .entry(hashed_address)
+                .or_default()
+                .insert(Nibbles::unpack(hashed_slot));
+        },
+    );
 
     Ok(TriePrefixSets {
         account_prefix_set: account_prefix_set.freeze(),

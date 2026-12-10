@@ -34,6 +34,7 @@ mod root;
 mod set_root;
 mod take_updates;
 mod update_leaves;
+mod value_shapes;
 mod wipe_clear;
 
 const fn epoch(value: u64) -> TrieNodeEpoch {
@@ -197,6 +198,7 @@ use root::*;
 use set_root::*;
 use take_updates::*;
 use update_leaves::*;
+use value_shapes::*;
 use wipe_clear::*;
 
 // ---------------------------------------------------------------------------
@@ -313,4 +315,9 @@ sparse_trie_tests! {
     test_find_leaf_before_update_to_check_existence,
     test_prune_then_reuse_for_next_block,
     test_repeated_prune_and_reveal_with_deep_subtries,
+
+    // value_shapes
+    test_account_sized_and_multi_block_leaf_values,
+    test_extension_heavy_trie,
+    test_deletions_collapse_to_root_leaf_then_empty,
 }
