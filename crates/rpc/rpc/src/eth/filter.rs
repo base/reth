@@ -630,7 +630,13 @@ where
         &self,
         kind: FilterKind<RpcTransaction<Eth::NetworkTypes>>,
     ) -> RpcResult<FilterId> {
-        let last_poll_block_number = self.provider().best_block_number().to_rpc_result()?;
+        let best_block_number = self.provider().best_block_number().to_rpc_result()?;
+        // A block filter reports blocks added after it was installed, so its first poll starts
+        // after the current head instead of reporting the head that already existed.
+        let last_poll_block_number = match kind {
+            FilterKind::Block => best_block_number + 1,
+            _ => best_block_number,
+        };
         let subscription_id = self.id_provider.next_id();
 
         let id = match subscription_id {
@@ -1468,6 +1474,28 @@ mod tests {
             EthEvmConfig::new(provider.chain_spec()),
         )
         .build()
+    }
+
+    #[tokio::test]
+    async fn block_filter_first_poll_reports_only_new_blocks() {
+        let provider = MockEthProvider::default();
+        let head_hash = FixedBytes::random();
+        provider.add_header(head_hash, alloy_consensus::Header { number: 1, ..Default::default() });
+        let eth_api = build_test_eth_api(provider.clone());
+        let eth_filter =
+            super::EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test());
+
+        let id = eth_filter.new_block_filter().await.unwrap();
+        let changes = eth_filter.filter_changes(id.clone()).await.unwrap();
+        assert!(matches!(changes, FilterChanges::Empty), "head reported again: {changes:?}");
+
+        let next_hash = FixedBytes::random();
+        provider.add_header(next_hash, alloy_consensus::Header { number: 2, ..Default::default() });
+        let changes = eth_filter.filter_changes(id).await.unwrap();
+        assert!(
+            matches!(&changes, FilterChanges::Hashes(hashes) if hashes == &vec![next_hash]),
+            "{changes:?}"
+        );
     }
 
     #[tokio::test]
