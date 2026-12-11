@@ -228,25 +228,25 @@ where
         let info = self.provider().chain_info()?;
         let best_number = info.best_number;
 
-        // start_block is the block from which we should start fetching changes, the next block from
-        // the last time changes were polled, in other words the best block at last poll + 1
+        // start_block is the first block the filter has not delivered changes for yet
         let (start_block, kind) = {
             let mut filters = self.inner.active_filters.inner.lock().await;
-            let filter = filters.get_mut(&id).ok_or(EthFilterError::FilterNotFound(id))?;
-
-            if filter.block > best_number {
-                // no new blocks since the last poll
-                return Ok(FilterChanges::Empty)
-            }
-
-            // update filter
-            // we fetch all changes from [filter.block..best_block], so we advance the filter's
-            // block to `best_block +1`, the next from which we should start fetching changes again
-            let mut block = best_number + 1;
-            std::mem::swap(&mut filter.block, &mut block);
+            let filter =
+                filters.get_mut(&id).ok_or_else(|| EthFilterError::FilterNotFound(id.clone()))?;
             filter.last_poll_timestamp = Instant::now();
 
-            (block, filter.kind.clone())
+            // Pending transactions arrive between blocks, so only block and log filters can skip a
+            // poll without a new block.
+            if filter.block > best_number &&
+                matches!(filter.kind, FilterKind::Block | FilterKind::Log(_))
+            {
+                // no new blocks since the last poll
+                return Ok(FilterChanges::Empty);
+            }
+
+            // The cursor is the first block this poll returns changes for. It only moves once the
+            // poll's changes were fetched, so a failed poll is retried over the same range.
+            (filter.block, filter.kind.clone())
         };
 
         match kind {
@@ -266,44 +266,114 @@ where
                     self.provider().canonical_hashes_range(start_block, end_block).map_err(
                         |_| EthApiError::HeaderRangeNotFound(start_block.into(), end_block.into()),
                     )?;
+                self.advance_filter_cursor(&id, end_block).await;
                 Ok(FilterChanges::Hashes(block_hashes))
             }
             FilterKind::Log(filter) => {
+                let limits = self.inner.query_limits;
                 let (from_block_number, to_block_number) = match filter.block_option {
                     FilterBlockOption::Range { from_block, to_block } => {
-                        let from = from_block
-                            .map(|num| self.provider().convert_block_number(num))
-                            .transpose()?
-                            .flatten();
-                        let to = to_block
-                            .map(|num| self.provider().convert_block_number(num))
-                            .transpose()?
-                            .flatten();
-                        logs_utils::get_filter_block_range(from, to, start_block, info)?
+                        // `latest` and `pending` do not bound a poll: it covers the blocks since
+                        // the last poll, so they are dropped here instead of being resolved to a
+                        // number that would pin the range in place.
+                        let bound = |num: Option<BlockNumberOrTag>| {
+                            num.filter(|num| !num.is_latest() && !num.is_pending())
+                                .map(|num| self.provider().convert_block_number(num))
+                                .transpose()
+                                .map(Option::flatten)
+                        };
+                        let (from, to) = (bound(from_block)?, bound(to_block)?);
+
+                        // A filter whose own range is invalid reports that on every poll. It is
+                        // not a range the cursor has already delivered, so it must not fall
+                        // through to the empty response below.
+                        if let (Some(from), Some(to)) = (from, to) &&
+                            from > to
+                        {
+                            return Err(EthFilterError::InvalidBlockRangeParams);
+                        }
+
+                        // Only the blocks the cursor has not delivered yet, clamped to the
+                        // filter's own range.
+                        (
+                            from.map_or(start_block, |from| from.max(start_block)),
+                            to.map_or(best_number, |to| to.min(best_number)),
+                        )
                     }
-                    FilterBlockOption::AtBlockHash(block_hash) => {
-                        // blockHash is equivalent to fromBlock = toBlock = the block number with
-                        // hash blockHash
-                        // get_logs_in_block_range is inclusive
-                        let block_number = self
-                            .provider()
-                            .block_number(block_hash)?
-                            .ok_or(ProviderError::HeaderNotFound(block_hash.into()))?;
-                        (block_number, block_number)
+                    FilterBlockOption::AtBlockHash(_) => {
+                        // The block is read by its hash, so a reorg cannot make the poll return
+                        // the logs of the block that replaced it. Once delivered, no later poll
+                        // has anything left to return, since the block never changes.
+                        let logs = self.inner.clone().logs_for_filter(*filter, limits).await?;
+                        self.advance_filter_cursor(&id, u64::MAX).await;
+                        return Ok(FilterChanges::Logs(logs));
                     }
                 };
-                let logs = self
+
+                if from_block_number > to_block_number {
+                    // every block in the filter's range was already delivered
+                    return Ok(FilterChanges::Empty);
+                }
+
+                // A poll delivers at most the configured block cap, so the next poll continues
+                // from where this one stopped instead of failing the whole range.
+                let to_block_number = limits.max_blocks_per_filter.map_or(to_block_number, |max| {
+                    to_block_number.min(from_block_number.saturating_add(max))
+                });
+                let (logs, delivered_to) = match self
                     .inner
                     .clone()
                     .get_logs_in_block_range(
-                        *filter,
+                        *filter.clone(),
                         from_block_number,
                         to_block_number,
-                        self.inner.query_limits,
+                        limits,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(logs) => (logs, to_block_number),
+                    Err(EthFilterError::QueryExceedsMaxResults { to_block, .. }) => {
+                        // Deliver the prefix of blocks that fits under the log cap, the next poll
+                        // continues from there.
+                        let logs = self
+                            .inner
+                            .clone()
+                            .get_logs_in_block_range(*filter, from_block_number, to_block, limits)
+                            .await?;
+                        (logs, to_block)
+                    }
+                    Err(err @ EthFilterError::ReceiptsUnavailable(_)) => {
+                        // Pruned receipts do not come back, so retrying would fail the same way on
+                        // every later poll. The error reports the gap, and the next poll continues
+                        // after this poll's range.
+                        self.advance_filter_cursor(&id, to_block_number + 1).await;
+                        return Err(err);
+                    }
+                    Err(err) => return Err(err),
+                };
+                self.advance_filter_cursor(&id, delivered_to + 1).await;
                 Ok(FilterChanges::Logs(logs))
             }
+        }
+    }
+
+    /// Moves the cursor of the filter with the given id to `next`, the first block a subsequent
+    /// poll returns changes for, or `u64::MAX` once the filter has nothing left to deliver.
+    ///
+    /// The cursor only moves forward. If two polls of the same filter overlap, both scan the same
+    /// unacknowledged range and return the same changes, which is the at-least-once delivery the
+    /// two exceptions below rely on, but neither can move the cursor back over a range that was
+    /// already delivered.
+    ///
+    /// A poll that returned its changes and then had its response dropped by the transport is not
+    /// retried, since the cursor has already moved past them. The two exceptions are a single
+    /// block whose logs alone exceed the response size limit, which is returned whole as
+    /// `eth_getLogs` does for one block, and a poll whose range was skipped because receipts in it
+    /// were pruned.
+    async fn advance_filter_cursor(&self, id: &FilterId, next: u64) {
+        let mut filters = self.inner.active_filters.inner.lock().await;
+        if let Some(filter) = filters.get_mut(id) {
+            filter.block = filter.block.max(next);
         }
     }
 
@@ -325,7 +395,7 @@ where
                 *inner_filter.clone()
             } else {
                 // Not a log filter
-                return Err(EthFilterError::FilterNotFound(id))
+                return Err(EthFilterError::FilterNotFound(id));
             }
         };
 
@@ -504,7 +574,7 @@ where
                             }
                         }
                         None => ProviderError::HeaderNotFound(block_hash.into()).into(),
-                    })
+                    });
                 };
 
                 let header = if let Some(block) = &maybe_block {
@@ -528,7 +598,7 @@ where
                 }
 
                 if !filter.matches_bloom(header.logs_bloom()) {
-                    return Ok(Vec::new())
+                    return Ok(Vec::new());
                 }
 
                 let mut all_logs = Vec::new();
@@ -576,7 +646,7 @@ where
                                 &pending_block.receipts,
                                 false, // removed = false for pending blocks
                             )?;
-                            return Ok(all_logs)
+                            return Ok(all_logs);
                         }
                     }
                 }
@@ -665,13 +735,13 @@ where
 
         // perform boundary checks first
         if to_block < from_block {
-            return Err(EthFilterError::InvalidBlockRangeParams)
+            return Err(EthFilterError::InvalidBlockRangeParams);
         }
 
         if let Some(max_blocks_per_filter) =
             limits.max_blocks_per_filter.filter(|limit| to_block - from_block > *limit)
         {
-            return Err(EthFilterError::QueryExceedsMaxBlocks(max_blocks_per_filter))
+            return Err(EthFilterError::QueryExceedsMaxBlocks(max_blocks_per_filter));
         }
 
         // The scan occupies a blocking thread until it completes, so it shares the budget for
@@ -740,7 +810,7 @@ where
 
             while let Some(header) = headers_iter.next() {
                 if !filter.matches_bloom(header.logs_bloom()) {
-                    continue
+                    continue;
                 }
 
                 let current_number = header.number();
@@ -992,7 +1062,7 @@ impl Iterator for BlockRangeInclusiveIter {
         let start = self.iter.next()?;
         let end = (start + self.step).min(self.end);
         if start > end {
-            return None
+            return None;
         }
         Some((start, end))
     }
@@ -1200,7 +1270,7 @@ impl<
         let Some((receipts, maybe_block)) =
             self.filter_inner.eth_cache().get_receipts_and_maybe_block(header.hash()).await?
         else {
-            return Err(EthFilterError::ReceiptsUnavailable(header.number()))
+            return Err(EthFilterError::ReceiptsUnavailable(header.number()));
         };
 
         Ok(Some(ReceiptBlockResult { receipts, recovered_block: maybe_block, header }))
@@ -2309,5 +2379,235 @@ mod tests {
             .await
             .unwrap();
         assert!(logs.is_empty());
+    }
+
+    /// Adds block `number` with one transaction that emits one log, so a returned log identifies
+    /// its block by number.
+    fn add_block_with_log(
+        provider: &MockEthProvider,
+        number: u64,
+        parent_hash: FixedBytes<32>,
+    ) -> FixedBytes<32> {
+        use alloy_consensus::TxLegacy;
+        use reth_db_api::models::StoredBlockBodyIndices;
+        use reth_ethereum_primitives::{Receipt, TransactionSigned, TxType};
+
+        let tx = TransactionSigned::new_unhashed(
+            TxLegacy {
+                chain_id: Some(1),
+                nonce: 0,
+                gas_price: 21_000,
+                gas_limit: 21_000,
+                to: alloy_primitives::TxKind::Call(alloy_primitives::Address::ZERO),
+                value: alloy_primitives::U256::ZERO,
+                input: alloy_primitives::Bytes::new(),
+            }
+            .into(),
+            alloy_primitives::Signature::test_signature(),
+        );
+
+        let header = alloy_consensus::Header {
+            number,
+            parent_hash,
+            logs_bloom: Bloom::repeat_byte(1u8),
+            ..Default::default()
+        };
+        let hash = header.hash_slow();
+        provider.add_block(
+            hash,
+            reth_ethereum_primitives::Block {
+                header,
+                body: reth_ethereum_primitives::BlockBody {
+                    transactions: vec![tx],
+                    ..Default::default()
+                },
+            },
+        );
+        provider.add_receipts(
+            number,
+            vec![Receipt {
+                tx_type: TxType::Legacy,
+                cumulative_gas_used: 21_000,
+                logs: vec![alloy_primitives::Log {
+                    address: alloy_primitives::Address::ZERO,
+                    data: alloy_primitives::LogData::new_unchecked(
+                        vec![],
+                        alloy_primitives::Bytes::new(),
+                    ),
+                }],
+                success: true,
+            }],
+        );
+        provider.add_block_body_indices(
+            number,
+            StoredBlockBodyIndices { first_tx_num: number, tx_count: 1 },
+        );
+        hash
+    }
+
+    /// A provider holding blocks `0..=head`, each with one log.
+    fn provider_with_logs(head: u64) -> MockEthProvider {
+        let provider = MockEthProvider::default();
+        let mut parent_hash = FixedBytes::default();
+        for number in 0..=head {
+            parent_hash = add_block_with_log(&provider, number, parent_hash);
+        }
+        provider
+    }
+
+    fn log_block_numbers<T>(changes: FilterChanges<T, RpcLog<Ethereum>>) -> Vec<u64> {
+        let FilterChanges::Logs(logs) = changes else { panic!("expected logs") };
+        logs.into_iter().map(|log| log.block_number.expect("log has a block number")).collect()
+    }
+
+    // Install at head 300, then advance the chain to 552. The filter's window starts at the block
+    // it was installed at, so one poll delivers 300..=552 and nothing is delivered twice. The
+    // poll covers 253 blocks with every bloom matching, which halves the cached-mode threshold to
+    // 125, so the range is read from the provider rather than the engine cache. That is the path a
+    // filter that fell behind uses, and the one that reports pruned receipts.
+    #[tokio::test]
+    async fn test_filter_changes_only_delivers_new_logs() {
+        let provider = provider_with_logs(300);
+        let eth_filter = super::EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::new().from_block(0u64)).await.unwrap();
+
+        let mut parent_hash = provider.block_hash(300).unwrap().expect("block 300 exists");
+        for number in 301..=552 {
+            parent_hash = add_block_with_log(&provider, number, parent_hash);
+        }
+
+        let delivered = log_block_numbers(eth_filter.filter_changes(id.clone()).await.unwrap());
+        assert_eq!(delivered.first(), Some(&300));
+        assert_eq!(delivered.last(), Some(&552));
+        assert_eq!(delivered.len(), 253);
+
+        // the poll returned every block it covered
+        assert!(matches!(eth_filter.filter_changes(id).await.unwrap(), FilterChanges::Empty));
+    }
+
+    // A `toBlock` past the head is not an error: the poll ends at the head.
+    #[tokio::test]
+    async fn test_filter_changes_clamps_future_to_block() {
+        let provider = provider_with_logs(300);
+        let eth_filter = super::EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter
+            .new_filter(
+                Filter::new().from_block(0u64).to_block(BlockNumberOrTag::from(1_000_000u64)),
+            )
+            .await
+            .unwrap();
+
+        let mut parent_hash = provider.block_hash(300).unwrap().expect("block 300 exists");
+        for number in 301..=552 {
+            parent_hash = add_block_with_log(&provider, number, parent_hash);
+        }
+
+        let delivered = log_block_numbers(eth_filter.filter_changes(id).await.unwrap());
+        assert_eq!(delivered.last(), Some(&552));
+        assert_eq!(delivered.len(), 253);
+    }
+
+    // A filter whose own range is invalid reports that instead of reporting an exhausted cursor.
+    #[tokio::test]
+    async fn test_filter_changes_reports_an_invalid_range() {
+        let provider = provider_with_logs(300);
+        let eth_filter = super::EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter
+            .new_filter(Filter::new().from_block(400u64).to_block(BlockNumberOrTag::from(350u64)))
+            .await
+            .unwrap();
+
+        let err = eth_filter.filter_changes(id).await.unwrap_err();
+        assert!(matches!(err, EthFilterError::InvalidBlockRangeParams), "{err:?}");
+    }
+
+    // A poll delivers at most the configured block cap and the next poll continues from there, so
+    // the cap pages the range instead of failing it.
+    #[tokio::test]
+    async fn test_filter_changes_pages_over_block_limit() {
+        let provider = provider_with_logs(300);
+        let eth_filter = super::EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default().max_blocks_per_filter(10),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::new().from_block(0u64)).await.unwrap();
+
+        let mut parent_hash = provider.block_hash(300).unwrap().expect("block 300 exists");
+        for number in 301..=330 {
+            parent_hash = add_block_with_log(&provider, number, parent_hash);
+        }
+
+        let mut delivered = Vec::new();
+        for _ in 0..10 {
+            let changes = eth_filter.filter_changes(id.clone()).await.unwrap();
+            let FilterChanges::Logs(logs) = changes else { break };
+            let page: Vec<u64> = logs.into_iter().map(|log| log.block_number.unwrap()).collect();
+            if page.is_empty() {
+                break;
+            }
+            // a page is at most the cap and every block is delivered
+            assert!(page.len() <= 11, "{page:?}");
+            delivered.extend(page);
+        }
+
+        assert_eq!(delivered, (300..=330).collect::<Vec<_>>());
+    }
+
+    // A poll that reaches pruned receipts reports the gap once, then continues past it, so the
+    // filter cannot fail on the same block forever.
+    #[tokio::test]
+    async fn test_filter_poll_skips_pruned_receipts() {
+        let provider = provider_with_logs(300);
+        let eth_filter = super::EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::new().from_block(0u64)).await.unwrap();
+
+        let mut parent_hash = provider.block_hash(300).unwrap().expect("block 300 exists");
+        for number in 301..=552 {
+            parent_hash = add_block_with_log(&provider, number, parent_hash);
+        }
+        // the receipts of one block in the polled range were pruned
+        provider.receipts.lock().remove(&400);
+
+        let err = eth_filter.filter_changes(id.clone()).await.unwrap_err();
+        assert!(matches!(err, EthFilterError::ReceiptsUnavailable(400)), "{err:?}");
+
+        // the pruned range is not retried, so the next poll does not repeat the same failure
+        let next = eth_filter.filter_changes(id).await;
+        assert!(!matches!(next, Err(EthFilterError::ReceiptsUnavailable(_))), "{next:?}");
+    }
+
+    // `eth_getFilterLogs` still serves the filter's whole range, which is what a caller that missed
+    // polls depends on and what geth returns.
+    #[tokio::test]
+    async fn test_filter_logs_still_returns_whole_range() {
+        let provider = provider_with_logs(552);
+        let eth_filter = super::EthFilter::new(
+            build_test_eth_api(provider.clone()),
+            EthFilterConfig::default(),
+            Runtime::test(),
+        );
+        let id = eth_filter.new_filter(Filter::new().from_block(0u64)).await.unwrap();
+
+        let logs = eth_filter.filter_logs(id).await.unwrap();
+        assert_eq!(logs.len(), 553);
+        assert_eq!(logs.first().and_then(|log| log.block_number), Some(0));
+        assert_eq!(logs.last().and_then(|log| log.block_number), Some(552));
     }
 }
