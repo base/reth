@@ -2393,6 +2393,9 @@ mod tests {
                     state.canonical_hashes_range(0, blocks.len() as BlockNumber)?,
                     hashes[..=number]
                 );
+                assert!(state
+                    .canonical_hashes_range(state_block.number + 2, blocks.len() as BlockNumber)?
+                    .is_empty());
             }
         }
 

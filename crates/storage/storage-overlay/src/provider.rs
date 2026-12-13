@@ -563,6 +563,9 @@ where
             self.execution_overlay()?;
         // Like `block_hash`, stop at the state block.
         let end = end.min(state_block_number.saturating_add(1));
+        if start >= end {
+            return Ok(Vec::new())
+        }
         let mut block_hashes =
             overlay.block_hashes().iter().filter(|block| (start..end).contains(&block.number));
         let Some(first_block) = block_hashes.next() else {
