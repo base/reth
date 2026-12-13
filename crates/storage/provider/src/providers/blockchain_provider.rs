@@ -1573,6 +1573,97 @@ mod tests {
     }
 
     #[test]
+    fn test_tx_hash_lookups_skip_reorged_out_storage_blocks() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let params =
+            BlockRangeParams { parent: Some(B256::ZERO), tx_count: 1..3, ..Default::default() };
+        let db_blocks = random_block_range(&mut rng, 0..=4, params);
+        let db_receipts: Vec<Vec<Receipt>> = db_blocks
+            .iter()
+            .map(|block| {
+                block
+                    .body()
+                    .transactions
+                    .iter()
+                    .map(|tx| random_receipt(&mut rng, tx, Some(2), None))
+                    .collect()
+            })
+            .collect();
+
+        let factory = create_test_provider_factory();
+        let provider_rw = factory.database_provider_rw()?;
+        for block in &db_blocks {
+            provider_rw.insert_block(&block.clone().try_recover()?)?;
+        }
+        provider_rw.write_state(
+            &ExecutionOutcome {
+                first_block: 0,
+                receipts: db_receipts.clone(),
+                ..Default::default()
+            },
+            OriginalValuesKnown::No,
+            StateWriteConfig::default(),
+        )?;
+        provider_rw.commit()?;
+
+        // Reorg to a shorter fork that replaces persisted blocks 3 and 4 with a single block 3',
+        // before the replaced blocks are removed from storage.
+        let fork_block = random_block(
+            &mut rng,
+            3,
+            BlockParams {
+                parent: Some(db_blocks[2].hash()),
+                tx_count: Some(1),
+                ..Default::default()
+            },
+        );
+        let fork_receipt =
+            random_receipt(&mut rng, &fork_block.body().transactions[0], Some(2), None);
+        let provider = BlockchainProvider::new(factory.clone())?;
+        provider.canonical_in_memory_state.update_chain(NewCanonicalChain::Commit {
+            new: vec![ExecutedBlock {
+                recovered_block: Arc::new(fork_block.clone().try_recover()?),
+                execution_output: BlockExecutionOutput {
+                    result: BlockExecutionResult {
+                        receipts: vec![fork_receipt.clone()],
+                        requests: Default::default(),
+                        gas_used: 0,
+                        blob_gas_used: 0,
+                    },
+                    state: BundleState::default(),
+                }
+                .into(),
+                ..Default::default()
+            }],
+        });
+        provider.set_canonical_head(fork_block.clone_sealed_header());
+
+        // Same height as the fork block but a different hash, and above the new head.
+        for block in [&db_blocks[3], &db_blocks[4]] {
+            let hash = *block.body().transactions[0].tx_hash();
+            let storage = factory.provider()?;
+            assert!(storage.transaction_by_hash_with_meta(hash)?.is_some());
+            assert!(storage.receipt_by_hash(hash)?.is_some());
+            assert_eq!(provider.transaction_by_hash_with_meta(hash)?, None);
+            assert_eq!(provider.receipt_by_hash(hash)?, None);
+        }
+
+        // Persisted transactions below the fork point still resolve from storage.
+        let tx = &db_blocks[1].body().transactions[0];
+        let (found, meta) = provider.transaction_by_hash_with_meta(*tx.tx_hash())?.unwrap();
+        assert_eq!((&found, meta.block_hash, meta.block_number), (tx, db_blocks[1].hash(), 1));
+        assert_eq!(provider.receipt_by_hash(*tx.tx_hash())?, Some(db_receipts[1][0].clone()));
+
+        // Transactions in the new fork resolve from memory.
+        let tx = &fork_block.body().transactions[0];
+        let (found, meta) = provider.transaction_by_hash_with_meta(*tx.tx_hash())?.unwrap();
+        assert_eq!((&found, meta.block_hash, meta.block_number), (tx, fork_block.hash(), 3));
+        assert_eq!(provider.receipt_by_hash(*tx.tx_hash())?, Some(fork_receipt));
+
+        Ok(())
+    }
+
+    #[test]
     fn test_receipt_provider_id_ext_receipts_by_block_id() -> eyre::Result<()> {
         let mut rng = generators::rng();
         let (provider, database_blocks, in_memory_blocks, receipts) = provider_with_random_blocks(

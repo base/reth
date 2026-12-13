@@ -103,6 +103,18 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         (start, end)
     }
 
+    /// Returns `true` if the persisted block `number`/`hash` is not on this snapshot's canonical
+    /// chain.
+    ///
+    /// After a reorg, the new chain is published in memory before the replaced blocks are removed
+    /// from storage, so storage lookups by transaction hash can still resolve to replaced blocks.
+    fn is_reorged_out(&self, number: BlockNumber, hash: BlockHash) -> bool {
+        self.head_block.as_ref().is_some_and(|head| {
+            number > head.number() ||
+                head.block_on_chain(number.into()).is_some_and(|block| block.hash() != hash)
+        })
+    }
+
     /// Storage provider for latest block
     fn latest_ref<'a>(&'a self) -> ProviderResult<Box<dyn StateProvider + 'a>> {
         trace!(target: "providers::blockchain", "Getting latest block state provider");
@@ -982,7 +994,10 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ConsistentProvider<N> {
             return Ok(Some((tx, meta)))
         }
 
-        self.storage_provider.transaction_by_hash_with_meta(tx_hash)
+        Ok(self
+            .storage_provider
+            .transaction_by_hash_with_meta(tx_hash)?
+            .filter(|(_, meta)| !self.is_reorged_out(meta.block_number, meta.block_hash)))
     }
 
     fn transactions_by_block(
@@ -1084,7 +1099,19 @@ impl<N: ProviderNodeTypes> ReceiptProvider for ConsistentProvider<N> {
             }
         }
 
-        self.storage_provider.receipt_by_hash(hash)
+        let Some(id) = self.storage_provider.transaction_id(hash)? else { return Ok(None) };
+        // Only persisted blocks above the in-memory anchor can be reorged out, so the block hash
+        // read is skipped for everything else.
+        if let Some(head) = &self.head_block &&
+            let Some(number) = self.storage_provider.block_by_transaction_id(id)? &&
+            number > head.anchor().number &&
+            self.storage_provider
+                .block_hash(number)?
+                .is_none_or(|block_hash| self.is_reorged_out(number, block_hash))
+        {
+            return Ok(None)
+        }
+        self.storage_provider.receipt(id)
     }
 
     fn receipts_by_block(
