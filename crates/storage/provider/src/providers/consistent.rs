@@ -103,16 +103,14 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         (start, end)
     }
 
-    /// Returns `true` if the persisted block `number`/`hash` is not on this snapshot's canonical
-    /// chain.
+    /// Returns `true` if a storage hit in block `number` can be trusted after the in-memory chain
+    /// was searched without a match.
     ///
-    /// After a reorg, the new chain is published in memory before the replaced blocks are removed
-    /// from storage, so storage lookups by transaction hash can still resolve to replaced blocks.
-    fn is_reorged_out(&self, number: BlockNumber, hash: BlockHash) -> bool {
-        self.head_block.as_ref().is_some_and(|head| {
-            number > head.number() ||
-                head.block_on_chain(number.into()).is_some_and(|block| block.hash() != hash)
-        })
+    /// Every canonical block above the in-memory anchor is part of the in-memory chain. After a
+    /// reorg, the new chain is published in memory before the replaced blocks are removed from
+    /// storage, so a storage hit above the anchor belongs to a block that is no longer canonical.
+    fn is_canonical_storage_hit(&self, number: BlockNumber) -> bool {
+        self.head_block.as_ref().is_none_or(|head| number <= head.anchor().number)
     }
 
     /// Storage provider for latest block
@@ -997,7 +995,7 @@ impl<N: ProviderNodeTypes> TransactionsProvider for ConsistentProvider<N> {
         Ok(self
             .storage_provider
             .transaction_by_hash_with_meta(tx_hash)?
-            .filter(|(_, meta)| !self.is_reorged_out(meta.block_number, meta.block_hash)))
+            .filter(|(_, meta)| self.is_canonical_storage_hit(meta.block_number)))
     }
 
     fn transactions_by_block(
@@ -1100,14 +1098,11 @@ impl<N: ProviderNodeTypes> ReceiptProvider for ConsistentProvider<N> {
         }
 
         let Some(id) = self.storage_provider.transaction_id(hash)? else { return Ok(None) };
-        // Only persisted blocks above the in-memory anchor can be reorged out, so the block hash
-        // read is skipped for everything else.
-        if let Some(head) = &self.head_block &&
-            let Some(number) = self.storage_provider.block_by_transaction_id(id)? &&
-            number > head.anchor().number &&
-            self.storage_provider
-                .block_hash(number)?
-                .is_none_or(|block_hash| self.is_reorged_out(number, block_hash))
+        if self.head_block.is_some() &&
+            !self
+                .storage_provider
+                .block_by_transaction_id(id)?
+                .is_some_and(|number| self.is_canonical_storage_hit(number))
         {
             return Ok(None)
         }

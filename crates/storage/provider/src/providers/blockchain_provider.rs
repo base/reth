@@ -1648,11 +1648,11 @@ mod tests {
             assert_eq!(provider.receipt_by_hash(hash)?, None);
         }
 
-        // Persisted transactions below the fork point still resolve from storage.
-        let tx = &db_blocks[1].body().transactions[0];
+        // Persisted transactions up to and including the fork point still resolve from storage.
+        let tx = &db_blocks[2].body().transactions[0];
         let (found, meta) = provider.transaction_by_hash_with_meta(*tx.tx_hash())?.unwrap();
-        assert_eq!((&found, meta.block_hash, meta.block_number), (tx, db_blocks[1].hash(), 1));
-        assert_eq!(provider.receipt_by_hash(*tx.tx_hash())?, Some(db_receipts[1][0].clone()));
+        assert_eq!((&found, meta.block_hash, meta.block_number), (tx, db_blocks[2].hash(), 2));
+        assert_eq!(provider.receipt_by_hash(*tx.tx_hash())?, Some(db_receipts[2][0].clone()));
 
         // Transactions in the new fork resolve from memory.
         let tx = &fork_block.body().transactions[0];
