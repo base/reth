@@ -1572,8 +1572,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_tx_hash_lookups_skip_reorged_out_storage_blocks() -> eyre::Result<()> {
+    /// Persists blocks `0..=4`, then commits an in-memory fork of `fork_len` blocks on top of
+    /// persisted block `fork_parent` without removing the replaced blocks from storage. Only the
+    /// fork tip has a transaction. Hash lookups must not resolve transactions or receipts from the
+    /// replaced blocks, while blocks up to the fork point and the new fork still resolve.
+    fn assert_tx_hash_lookups_skip_reorged_out(
+        fork_parent: usize,
+        fork_len: usize,
+    ) -> eyre::Result<()> {
         let mut rng = generators::rng();
         let params =
             BlockRangeParams { parent: Some(B256::ZERO), tx_count: 1..3, ..Default::default() };
@@ -1606,40 +1612,51 @@ mod tests {
         )?;
         provider_rw.commit()?;
 
-        // Reorg to a shorter fork that replaces persisted blocks 3 and 4 with a single block 3',
-        // before the replaced blocks are removed from storage.
-        let fork_block = random_block(
-            &mut rng,
-            3,
-            BlockParams {
-                parent: Some(db_blocks[2].hash()),
-                tx_count: Some(1),
-                ..Default::default()
-            },
-        );
+        let mut fork = Vec::with_capacity(fork_len);
+        let mut parent = db_blocks[fork_parent].hash();
+        for i in 1..=fork_len {
+            let block = random_block(
+                &mut rng,
+                (fork_parent + i) as u64,
+                BlockParams {
+                    parent: Some(parent),
+                    tx_count: Some((i == fork_len) as u8),
+                    ..Default::default()
+                },
+            );
+            parent = block.hash();
+            fork.push(block);
+        }
+        let fork_tip = fork.last().unwrap().clone();
         let fork_receipt =
-            random_receipt(&mut rng, &fork_block.body().transactions[0], Some(2), None);
+            random_receipt(&mut rng, &fork_tip.body().transactions[0], Some(2), None);
+
         let provider = BlockchainProvider::new(factory.clone())?;
         provider.canonical_in_memory_state.update_chain(NewCanonicalChain::Commit {
-            new: vec![ExecutedBlock {
-                recovered_block: Arc::new(fork_block.clone().try_recover()?),
-                execution_output: BlockExecutionOutput {
-                    result: BlockExecutionResult {
-                        receipts: vec![fork_receipt.clone()],
-                        requests: Default::default(),
-                        gas_used: 0,
-                        blob_gas_used: 0,
-                    },
-                    state: BundleState::default(),
-                }
-                .into(),
-                ..Default::default()
-            }],
+            new: fork
+                .iter()
+                .map(|block| -> eyre::Result<_> {
+                    let receipts = block.body().transactions.iter().map(|_| fork_receipt.clone());
+                    Ok(ExecutedBlock {
+                        recovered_block: Arc::new(block.clone().try_recover()?),
+                        execution_output: BlockExecutionOutput {
+                            result: BlockExecutionResult {
+                                receipts: receipts.collect(),
+                                requests: Default::default(),
+                                gas_used: 0,
+                                blob_gas_used: 0,
+                            },
+                            state: BundleState::default(),
+                        }
+                        .into(),
+                        ..Default::default()
+                    })
+                })
+                .collect::<eyre::Result<_>>()?,
         });
-        provider.set_canonical_head(fork_block.clone_sealed_header());
+        provider.set_canonical_head(fork_tip.clone_sealed_header());
 
-        // Same height as the fork block but a different hash, and above the new head.
-        for block in [&db_blocks[3], &db_blocks[4]] {
+        for block in &db_blocks[fork_parent + 1..] {
             let hash = *block.body().transactions[0].tx_hash();
             let storage = factory.provider()?;
             assert!(storage.transaction_by_hash_with_meta(hash)?.is_some());
@@ -1648,19 +1665,38 @@ mod tests {
             assert_eq!(provider.receipt_by_hash(hash)?, None);
         }
 
-        // Persisted transactions up to and including the fork point still resolve from storage.
-        let tx = &db_blocks[2].body().transactions[0];
+        let tx = &db_blocks[fork_parent].body().transactions[0];
         let (found, meta) = provider.transaction_by_hash_with_meta(*tx.tx_hash())?.unwrap();
-        assert_eq!((&found, meta.block_hash, meta.block_number), (tx, db_blocks[2].hash(), 2));
-        assert_eq!(provider.receipt_by_hash(*tx.tx_hash())?, Some(db_receipts[2][0].clone()));
+        assert_eq!(
+            (&found, meta.block_hash, meta.block_number),
+            (tx, db_blocks[fork_parent].hash(), fork_parent as u64)
+        );
+        assert_eq!(
+            provider.receipt_by_hash(*tx.tx_hash())?,
+            Some(db_receipts[fork_parent][0].clone())
+        );
 
-        // Transactions in the new fork resolve from memory.
-        let tx = &fork_block.body().transactions[0];
+        let tx = &fork_tip.body().transactions[0];
         let (found, meta) = provider.transaction_by_hash_with_meta(*tx.tx_hash())?.unwrap();
-        assert_eq!((&found, meta.block_hash, meta.block_number), (tx, fork_block.hash(), 3));
+        assert_eq!(
+            (&found, meta.block_hash, meta.block_number),
+            (tx, fork_tip.hash(), (fork_parent + fork_len) as u64)
+        );
         assert_eq!(provider.receipt_by_hash(*tx.tx_hash())?, Some(fork_receipt));
 
         Ok(())
+    }
+
+    #[test]
+    fn test_tx_hash_lookups_skip_blocks_replaced_by_shorter_fork() -> eyre::Result<()> {
+        // 3' replaces persisted blocks 3 and 4.
+        assert_tx_hash_lookups_skip_reorged_out(2, 1)
+    }
+
+    #[test]
+    fn test_tx_hash_lookups_skip_blocks_replaced_by_same_height_fork() -> eyre::Result<()> {
+        // 2'..4' replace persisted blocks 2..4, so the new head has the same height as the old one.
+        assert_tx_hash_lookups_skip_reorged_out(1, 3)
     }
 
     #[test]
