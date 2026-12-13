@@ -2366,6 +2366,40 @@ mod tests {
     }
 
     #[test]
+    fn test_state_provider_hides_block_hashes_above_state_block() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let (provider, database_blocks, in_memory_blocks, _) = provider_with_random_blocks(
+            &mut rng,
+            TEST_BLOCKS_COUNT,
+            TEST_BLOCKS_COUNT,
+            BlockRangeParams::default(),
+        )?;
+        let blocks = [database_blocks.clone(), in_memory_blocks.clone()].concat();
+        let hashes = blocks.iter().map(|block| block.hash()).collect::<Vec<_>>();
+
+        // State of a persisted block whose descendant is also persisted, and state of an
+        // in-memory block whose descendant is also in memory. Both must hide every later block.
+        for state_block in [&database_blocks[1], &in_memory_blocks[1]] {
+            let number = state_block.number as usize;
+            for state in [
+                provider.history_by_block_hash(state_block.hash())?,
+                provider.state_by_block_hash(state_block.hash())?,
+            ] {
+                for block in &blocks {
+                    let expected = (block.number <= state_block.number).then(|| block.hash());
+                    assert_eq!(state.block_hash(block.number)?, expected);
+                }
+                assert_eq!(
+                    state.canonical_hashes_range(0, blocks.len() as BlockNumber)?,
+                    hashes[..=number]
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn test_block_id_reader() -> eyre::Result<()> {
         // Create a new provider
         let mut rng = generators::rng();
